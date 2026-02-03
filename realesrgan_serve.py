@@ -32,13 +32,12 @@ def parse_args() -> argparse.Namespace:
         default="/nas/zhoubian/models/facexlib",
         help="Directory containing facexlib weights (detection_Resnet50_Final.pth, parsing_parsenet.pth).",
     )
-    p.add_argument("--url-only", action="store_true", default=True, help="Only allow /upscale_url")
+    p.add_argument("--url-only", action="store_true", default=False, help="Only allow /upscale_url")
     p.add_argument("--tile", type=int, default=0)
     p.add_argument("--tile-pad", type=int, default=10)
     p.add_argument("--pre-pad", type=int, default=0)
     p.add_argument("--fp32", action="store_true", default=False)
     p.add_argument("--gpu-id", type=int, default=None)
-    p.add_argument("--outscale", type=float, default=4.0)
     p.add_argument("--denoise-strength", type=float, default=0.5)
     p.add_argument("--download-timeout", type=float, default=20.0)
     p.add_argument("--max-image-bytes", type=int, default=20 * 1024 * 1024)
@@ -65,18 +64,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    # Pass server-only knobs to the app via env (single source of truth = CLI args).
-    # The API server reads these to enforce URL-only and keep client inputs minimal.
-    os.environ["REALESRGAN_URL_ONLY"] = "1" if args.url_only else "0"
-    os.environ["REALESRGAN_TILE"] = str(args.tile)
-    os.environ["REALESRGAN_TILE_PAD"] = str(args.tile_pad)
-    os.environ["REALESRGAN_PRE_PAD"] = str(args.pre_pad)
-    os.environ["REALESRGAN_FP32"] = "1" if args.fp32 else "0"
-    os.environ["REALESRGAN_GPU_ID"] = "" if args.gpu_id is None else str(args.gpu_id)
-    os.environ["REALESRGAN_OUTSCALE"] = str(args.outscale)
-    os.environ["REALESRGAN_DENOISE_STRENGTH"] = str(args.denoise_strength)
-    os.environ["REALESRGAN_DOWNLOAD_TIMEOUT"] = str(args.download_timeout)
-    os.environ["REALESRGAN_MAX_IMAGE_BYTES"] = str(args.max_image_bytes)
+    # Print what code is actually being executed + what routes are registered.
+    try:
+        import realesrgan_api_server as srv
+
+        print("[realesrgan_serve] realesrgan_api_server:", getattr(srv, "__file__", "<unknown>"))
+    except Exception as e:
+        print("[realesrgan_serve] failed to import realesrgan_api_server for debug:", type(e).__name__, str(e))
 
     app = create_app(
         weights_dir=args.weights_dir,
@@ -86,7 +80,26 @@ def main() -> None:
         default_model_name=args.default_model_name,
         default_model_path=(args.default_model_path or None),
         default_wdn_model_path=(args.default_wdn_model_path or None),
+        url_only=args.url_only,
+        tile=args.tile,
+        tile_pad=args.tile_pad,
+        pre_pad=args.pre_pad,
+        fp32=args.fp32,
+        gpu_id=args.gpu_id,
+        denoise_strength=args.denoise_strength,
+        download_timeout=args.download_timeout,
+        max_image_bytes=args.max_image_bytes,
     )
+
+    try:
+        paths = []
+        for r in getattr(app, "routes", []):
+            p = getattr(r, "path", None)
+            if p:
+                paths.append(p)
+        print("[realesrgan_serve] registered routes:", sorted(set(paths)))
+    except Exception:
+        pass
     uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info")
 
 

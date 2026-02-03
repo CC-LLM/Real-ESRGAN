@@ -19,7 +19,7 @@ import os
 import time
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, List
 
 import cv2
 import numpy as np
@@ -27,6 +27,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
 import logging
+import requests
 
 from basicsr.archs.rrdbnet_arch import RRDBNet
 from basicsr.utils import img2tensor, tensor2img
@@ -136,6 +137,76 @@ def _encode_png(img: np.ndarray) -> bytes:
     if not ok:
         raise HTTPException(status_code=500, detail="Failed to encode output image.")
     return buf.tobytes()
+
+def _encode_image(img: np.ndarray, output_path: str) -> bytes:
+    ext = os.path.splitext(output_path)[1].lower().lstrip(".")
+    if ext in ("", None):
+        ext = "png"
+    if ext == "jpeg":
+        ext = "jpg"
+    if ext not in ("png", "jpg", "webp"):
+        # keep safe defaults
+        ext = "png"
+    ok, buf = cv2.imencode(f".{ext}", img)
+    if not ok:
+        raise HTTPException(status_code=500, detail=f"Failed to encode output image as {ext}.")
+    return buf.tobytes()
+
+def _validate_local_path(path: str, kind: str) -> str:
+    if not os.path.isabs(path):
+        raise HTTPException(status_code=400, detail=f"{kind} must be an absolute path")
+    norm = os.path.realpath(path)
+    return norm
+
+def _read_local_bytes(path: str) -> bytes:
+    path = _validate_local_path(path, "image_path")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=400, detail={"error": "image_path not found", "path": path})
+    with open(path, "rb") as f:
+        return f.read()
+
+def _load_image_bytes_from_input(
+    image_input: str,
+    *,
+    download_timeout_s: float,
+    max_bytes: int,
+) -> bytes:
+    s = image_input.strip()
+    if s.startswith("data:image/"):
+        try:
+            _, b64 = s.split(",", 1)
+            return base64.b64decode(b64, validate=False)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid data URI: {type(e).__name__}: {e}")
+
+    if s.startswith(("http://", "https://")):
+        # Use requests for better TLS/proxy handling
+        try:
+            r = requests.get(s, timeout=download_timeout_s, stream=True)
+            r.raise_for_status()
+            data = b""
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                data += chunk
+                if len(data) > max_bytes:
+                    raise HTTPException(status_code=413, detail={"error": "image too large", "max_bytes": max_bytes})
+            return data
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Failed to download image_url: {type(e).__name__}: {e}")
+
+    # Heuristic: raw base64 (no data: prefix)
+    if len(s) > 100 and ("/" in s or "+" in s or "=" in s):
+        try:
+            return base64.b64decode(s, validate=False)
+        except Exception:
+            # Fall through to local path
+            pass
+
+    # local path
+    return _read_local_bytes(s)
 
 
 def _download_image_bytes(url: str, timeout_s: float, max_bytes: int) -> bytes:
@@ -592,6 +663,29 @@ class UpscaleURLRequest(BaseModel):
     outscale: float = Field(4.0, ge=0.5, le=8.0, description="Final upscale factor (user-controllable).")
     face_enhance: bool = Field(False)
 
+class UpscaleInputRequest(BaseModel):
+    """Flexible input: URL / local path / base64 / data URI."""
+    model_config = ConfigDict(extra="forbid")
+    image: str = Field(..., description="image_url, local path, base64 string, or data URI")
+    outscale: float = Field(4.0, ge=0.5, le=8.0)
+    face_enhance: bool = Field(False)
+    output_image_path: Optional[str] = Field(
+        None,
+        description="If provided, server saves output image to this absolute path.",
+    )
+    return_image_base64: bool = Field(
+        True,
+        description="Whether to include base64 image in response (set false when output_image_path is used).",
+    )
+
+class UpscaleResponse(BaseModel):
+    image_base64: Optional[str] = None
+    output_image_path: Optional[str] = None
+    time_cost: Optional[float] = None
+    inference_start_time: Optional[float] = None
+    inference_end_time: Optional[float] = None
+    timing: Optional[Dict[str, float]] = None
+
 
 def create_app(
     weights_dir: str,
@@ -601,6 +695,16 @@ def create_app(
     default_model_name: str = "RealESRGAN_x4plus",
     default_model_path: Optional[str] = None,
     default_wdn_model_path: Optional[str] = None,
+    # Server-side defaults (client cannot override; like cache-dit's manager config)
+    url_only: bool = True,
+    tile: int = 0,
+    tile_pad: int = 10,
+    pre_pad: int = 0,
+    fp32: bool = False,
+    gpu_id: Optional[int] = None,
+    denoise_strength: float = 0.5,
+    download_timeout: float = 20.0,
+    max_image_bytes: int = 20 * 1024 * 1024,
 ) -> FastAPI:
     sem = asyncio.Semaphore(int(max_concurrency))
     gfpgan_model_path = gfpgan_model_path or "/nas/zhoubian/models/GFPGAN/GFPGANv1.3.pth"
@@ -613,20 +717,7 @@ def create_app(
         default_wdn_model_path=default_wdn_model_path,
     )
 
-    # If enabled, only /upscale_url is allowed.
-    url_only = os.environ.get("REALESRGAN_URL_ONLY", "0") == "1"
-
-    # Server-side defaults (client cannot override)
-    server_tile = int(os.environ.get("REALESRGAN_TILE", "0"))
-    server_tile_pad = int(os.environ.get("REALESRGAN_TILE_PAD", "10"))
-    server_pre_pad = int(os.environ.get("REALESRGAN_PRE_PAD", "0"))
-    server_fp32 = os.environ.get("REALESRGAN_FP32", "0") == "1"
-    server_gpu_id = os.environ.get("REALESRGAN_GPU_ID")
-    server_gpu_id_int: Optional[int] = int(server_gpu_id) if server_gpu_id not in (None, "", "none", "None") else None
-    server_denoise_strength = float(os.environ.get("REALESRGAN_DENOISE_STRENGTH", "0.5"))
-
-    download_timeout = float(os.environ.get("REALESRGAN_DOWNLOAD_TIMEOUT", "20"))
-    max_image_bytes = int(os.environ.get("REALESRGAN_MAX_IMAGE_BYTES", str(20 * 1024 * 1024)))
+    server_gpu_id_int = gpu_id
 
     app = FastAPI(
         title="Real-ESRGAN Serving API",
@@ -719,9 +810,7 @@ def create_app(
         # URL-only endpoint: client can only pass image_url (+ outscale + face_enhance).
         t0 = time.perf_counter()
         t_download0 = time.perf_counter()
-        img_bytes = _download_image_bytes(
-            req.image_url, timeout_s=download_timeout, max_bytes=max_image_bytes
-        )
+        img_bytes = _download_image_bytes(req.image_url, timeout_s=download_timeout, max_bytes=max_image_bytes)
         t_download1 = time.perf_counter()
 
         t_decode0 = time.perf_counter()
@@ -738,11 +827,11 @@ def create_app(
                 None,
                 None,
                 req.outscale,
-                server_denoise_strength,
-                server_tile,
-                server_tile_pad,
-                server_pre_pad,
-                server_fp32,
+                denoise_strength,
+                tile,
+                tile_pad,
+                pre_pad,
+                fp32,
                 server_gpu_id_int,
                 req.face_enhance,
                 gfpgan_model_path,
@@ -780,6 +869,94 @@ def create_app(
             headers=_timing_headers(timing),
         )
 
+    @app.post("/upscale_input", response_model=UpscaleResponse)
+    async def upscale_input(req: UpscaleInputRequest):
+        if url_only:
+            raise HTTPException(status_code=400, detail="This server is configured for URL-only mode. Use POST /upscale_url.")
+
+        t0 = time.perf_counter()
+        t_load0 = time.perf_counter()
+        img_bytes = _load_image_bytes_from_input(
+            req.image,
+            download_timeout_s=download_timeout,
+            max_bytes=max_image_bytes,
+        )
+        t_load1 = time.perf_counter()
+
+        t_decode0 = time.perf_counter()
+        img = _imdecode(img_bytes)
+        t_decode1 = time.perf_counter()
+
+        inference_start_time = time.time()
+        async with sem:
+            t_infer0 = time.perf_counter()
+            output = await asyncio.get_event_loop().run_in_executor(
+                None,
+                manager.enhance,
+                img,
+                None,
+                None,
+                None,
+                req.outscale,
+                denoise_strength,
+                tile,
+                tile_pad,
+                pre_pad,
+                fp32,
+                server_gpu_id_int,
+                req.face_enhance,
+                gfpgan_model_path,
+            )
+            t_infer1 = time.perf_counter()
+        inference_end_time = time.time()
+
+        t_encode0 = time.perf_counter()
+        out_bytes = _encode_png(output)
+        t_encode1 = time.perf_counter()
+
+        saved_path = None
+        if req.output_image_path:
+            saved_path = _validate_local_path(req.output_image_path, "output_image_path")
+            os.makedirs(os.path.dirname(saved_path), exist_ok=True)
+            # Re-encode based on requested extension
+            out_bytes_for_file = _encode_image(output, saved_path)
+            with open(saved_path, "wb") as f:
+                f.write(out_bytes_for_file)
+
+        t1 = time.perf_counter()
+        timing = {
+            "load_ms": _ms(t_load1 - t_load0),
+            "decode_ms": _ms(t_decode1 - t_decode0),
+            "infer_ms": _ms(t_infer1 - t_infer0),
+            "encode_ms": _ms(t_encode1 - t_encode0),
+            "total_ms": _ms(t1 - t0),
+        }
+
+        img_b64 = None
+        if req.return_image_base64:
+            img_b64 = base64.b64encode(out_bytes).decode("ascii")
+
+        logger.info(
+            "upscale_input done total=%sms load=%sms decode=%sms infer=%sms encode=%sms face_enhance=%s outscale=%s saved=%s",
+            timing["total_ms"],
+            timing["load_ms"],
+            timing["decode_ms"],
+            timing["infer_ms"],
+            timing["encode_ms"],
+            req.face_enhance,
+            req.outscale,
+            bool(saved_path),
+        )
+
+        return UpscaleResponse(
+            image_base64=img_b64,
+            output_image_path=saved_path,
+            time_cost=(inference_end_time - inference_start_time),
+            inference_start_time=inference_start_time,
+            inference_end_time=inference_end_time,
+            timing=timing,
+        )
+
     return app
 
 
@@ -792,5 +969,14 @@ app = create_app(
     default_model_name=os.environ.get("REALESRGAN_DEFAULT_MODEL_NAME", "RealESRGAN_x4plus"),
     default_model_path=os.environ.get("REALESRGAN_DEFAULT_MODEL_PATH") or None,
     default_wdn_model_path=os.environ.get("REALESRGAN_DEFAULT_WDN_MODEL_PATH") or None,
+    url_only=os.environ.get("REALESRGAN_URL_ONLY", "0") == "1",
+    tile=int(os.environ.get("REALESRGAN_TILE", "0")),
+    tile_pad=int(os.environ.get("REALESRGAN_TILE_PAD", "10")),
+    pre_pad=int(os.environ.get("REALESRGAN_PRE_PAD", "0")),
+    fp32=os.environ.get("REALESRGAN_FP32", "0") == "1",
+    gpu_id=(int(os.environ["REALESRGAN_GPU_ID"]) if os.environ.get("REALESRGAN_GPU_ID") else None),
+    denoise_strength=float(os.environ.get("REALESRGAN_DENOISE_STRENGTH", "0.5")),
+    download_timeout=float(os.environ.get("REALESRGAN_DOWNLOAD_TIMEOUT", "20")),
+    max_image_bytes=int(os.environ.get("REALESRGAN_MAX_IMAGE_BYTES", str(20 * 1024 * 1024))),
 )
 
