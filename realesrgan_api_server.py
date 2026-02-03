@@ -910,11 +910,17 @@ def create_app(
             t_infer1 = time.perf_counter()
         inference_end_time = time.time()
 
+        # Encode only when needed:
+        # - return_image_base64=true -> encode to PNG for response payload
+        # - output_image_path set    -> encode to requested extension and save to disk
         t_encode0 = time.perf_counter()
-        out_bytes = _encode_png(output)
+        out_bytes: Optional[bytes] = None
+        if req.return_image_base64:
+            out_bytes = _encode_png(output)
         t_encode1 = time.perf_counter()
 
         saved_path = None
+        t_save0 = time.perf_counter()
         if req.output_image_path:
             saved_path = _validate_local_path(req.output_image_path, "output_image_path")
             os.makedirs(os.path.dirname(saved_path), exist_ok=True)
@@ -922,6 +928,7 @@ def create_app(
             out_bytes_for_file = _encode_image(output, saved_path)
             with open(saved_path, "wb") as f:
                 f.write(out_bytes_for_file)
+        t_save1 = time.perf_counter()
 
         t1 = time.perf_counter()
         timing = {
@@ -929,23 +936,28 @@ def create_app(
             "decode_ms": _ms(t_decode1 - t_decode0),
             "infer_ms": _ms(t_infer1 - t_infer0),
             "encode_ms": _ms(t_encode1 - t_encode0),
+            "save_ms": _ms(t_save1 - t_save0),
             "total_ms": _ms(t1 - t0),
         }
 
         img_b64 = None
         if req.return_image_base64:
+            if out_bytes is None:
+                raise HTTPException(status_code=500, detail="Internal: expected out_bytes for base64 response.")
             img_b64 = base64.b64encode(out_bytes).decode("ascii")
 
         logger.info(
-            "upscale_input done total=%sms load=%sms decode=%sms infer=%sms encode=%sms face_enhance=%s outscale=%s saved=%s",
+            "upscale_input done total=%sms load=%sms decode=%sms infer=%sms encode=%sms save=%sms face_enhance=%s outscale=%s saved=%s return_b64=%s",
             timing["total_ms"],
             timing["load_ms"],
             timing["decode_ms"],
             timing["infer_ms"],
             timing["encode_ms"],
+            timing["save_ms"],
             req.face_enhance,
             req.outscale,
             bool(saved_path),
+            req.return_image_base64,
         )
 
         return UpscaleResponse(
